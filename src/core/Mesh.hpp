@@ -21,6 +21,7 @@ public:
     [[nodiscard]] const Vec3& BoundsMin() const noexcept { return boundsMin_; }
     [[nodiscard]] const Vec3& BoundsMax() const noexcept { return boundsMax_; }
     [[nodiscard]] std::size_t UvOverlapCount() const noexcept { return uvOverlapCount_; }
+    [[nodiscard]] const auto& OverlappingFaces() const noexcept { return overlappingFaces_; }
     [[nodiscard]] bool UvOverlapCheckComplete() const noexcept { return uvOverlapCheckComplete_; }
     [[nodiscard]] const std::filesystem::path& SourcePath() const noexcept { return sourcePath_; }
 
@@ -33,6 +34,7 @@ private:
     Vec3 boundsMin_{};
     Vec3 boundsMax_{};
     std::size_t uvOverlapCount_{};
+    std::vector<std::uint8_t> overlappingFaces_;
     bool uvOverlapCheckComplete_{true};
 };
 

@@ -69,7 +69,12 @@ public:
 
     bool SetMesh(const Mesh& mesh, std::string& error);
     bool SetImportedModel(const ImportedModel& model, std::size_t selectedSurface,
-                          const TextureImage& selectedTexture, std::string& error);
+                          const TextureImage& selectedTexture, std::string& error,
+                          const Mesh* editingMesh = nullptr, std::span<const std::size_t> group = {});
+    void SetMeshOverlays(bool colors, bool overlaps) noexcept {
+        showVertexColors_ = colors;
+        showOverlaps_ = overlaps;
+    }
     bool SetSourceAndWorkingTexture(const TextureImage& image, std::string& error);
     bool SetWorkingTexture(const TextureImage& image, std::string& error);
     bool SetProjectionImage(const TextureImage& image, std::string& error);
@@ -154,7 +159,7 @@ private:
                      std::string& error) const;
     void DrawScene(std::uint32_t width, std::uint32_t height, const CameraState& camera,
                    const Vec2& minimumUv = {0.0f, 0.0f},
-                   const Vec2& maximumUv = {1.0f, 1.0f});
+                   const Vec2& maximumUv = {1.0f, 1.0f}, bool overlays = false);
     bool RenderProjectionToTarget(ID3D11RenderTargetView* target, float maxAngleDegrees,
                                   std::string& error);
     bool EnsureWorkingProjectionPreview(std::string& error);
@@ -187,6 +192,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> backCullRasterizer_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> bakeBlend_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> contextBlend_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> readOnlyDepth_;
 
     Microsoft::WRL::ComPtr<ID3D11Buffer> vertexBuffer_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> visibleIndexBuffer_;
@@ -203,6 +210,7 @@ private:
         MaterialAppearance appearance;
         Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
         bool sharesWorkingTexture{};
+        Vec3 center{};
     };
     std::vector<ReferenceGpuAsset> referenceAssets_;
     std::vector<ReferenceGpuAsset> importedContextAssets_;
@@ -263,6 +271,7 @@ private:
     std::vector<std::uint32_t> visibleIndices_;
     std::vector<std::uint8_t> hiddenFaces_;
     std::vector<std::uint8_t> selectedFaces_;
+    std::vector<std::uint8_t> overlappingFaces_;
     std::uint32_t viewportWidth_{};
     std::uint32_t viewportHeight_{};
     std::uint32_t textureWidth_{};
@@ -270,6 +279,8 @@ private:
     ProjectionPreviewMode projectionPreviewMode_{ProjectionPreviewMode::Disabled};
     bool referenceAssetsVisible_{true};
     bool shadingEnabled_{};
+    bool showVertexColors_{};
+    bool showOverlaps_{};
     bool originalTexturePreview_{};
     bool workingProjectionPreviewEnabled_{};
     std::array<float, 4> viewportBackgroundColor_{0.0467f, 0.0732f, 0.1070f, 1.0f};

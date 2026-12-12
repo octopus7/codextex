@@ -245,6 +245,7 @@ bool Mesh::AssignTriangles(const std::filesystem::path& path, std::vector<Vertex
 }
 
 std::size_t Mesh::DetectUvOverlaps() {
+    overlappingFaces_.assign(TriangleCount(), 0);
     constexpr int gridSize = 64;
     constexpr std::size_t maxCandidatePairs = 2'000'000;
     constexpr std::size_t maxCellEntries = 4'000'000;
@@ -300,6 +301,7 @@ std::size_t Mesh::DetectUvOverlaps() {
                     rhs[k] = vertices_[indices_[high * 3 + k]].uv;
                 }
                 if (TrianglesOverlapWithArea(lhs, rhs)) {
+                    overlappingFaces_[low] = overlappingFaces_[high] = 1;
                     ++overlaps;
                 }
             }

@@ -59,6 +59,7 @@ struct VSInput {
     float3 normal : NORMAL;
     float2 uv : TEXCOORD0;
     uint triangleId : TEXCOORD1;
+    float4 color : COLOR0;
 };
 struct VSOutput {
     float4 position : SV_POSITION;
@@ -67,6 +68,7 @@ struct VSOutput {
     float2 uv : TEXCOORD2;
     nointerpolation uint triangleId : TEXCOORD3;
     float3 localPosition : TEXCOORD4;
+    float3 color : COLOR0;
 };
 VSOutput VSMain(VSInput input) {
     VSOutput output;
@@ -77,6 +79,7 @@ VSOutput VSMain(VSInput input) {
     output.uv = input.uv;
     output.triangleId = input.triangleId;
     output.localPosition = input.position;
+    output.color = input.color.rgb;
     return output;
 }
 struct PSOutput {
@@ -112,7 +115,11 @@ PSOutput PSMain(VSOutput input) {
                                  (!ignorePositiveX || input.localPosition.x <= sideFilter.y);
         if (sideAllowed) color = lerp(color, projected, mask);
     }
-    if (selectedFaces[input.triangleId] != 0) {
+    uint flags = selectedFaces[input.triangleId];
+    if (materialParameters.z > 0.5) color = input.color;
+    if (materialParameters.w > 0.5 && (flags & 2u) != 0)
+        color = lerp(color, float3(1.0, 0.025, 0.30), 0.65);
+    if ((flags & 1u) != 0) {
         color = lerp(color, float3(1.0, 0.55, 0.05), 0.55);
     }
     output.color = float4(color, 1.0);
@@ -132,7 +139,7 @@ PSOutput PSReference(VSOutput input) {
         const float diffuse = saturate(dot(normalize(input.normal), lightDirection));
         color = albedo * (0.42 + diffuse * 0.58);
     }
-    output.color = float4(color, 1.0);
+    output.color = float4(color, materialParameters.x > 1.5 ? sample.a : 1.0);
     output.triangleId = 0;
     output.normal = float4(normalize(input.normal) * 0.5 + 0.5, 1.0);
     return output;
@@ -479,11 +486,12 @@ bool Renderer::CreateShaders(std::string& error) {
     if (SUCCEEDED(hr)) hr = device_->CreateComputeShader(maskFinalizeCs->GetBufferPointer(),
                                                          maskFinalizeCs->GetBufferSize(), nullptr,
                                                          maskFinalizeCs_.GetAddressOf());
-    const std::array<D3D11_INPUT_ELEMENT_DESC, 4> elements{{
+    const std::array<D3D11_INPUT_ELEMENT_DESC, 5> elements{{
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, offsetof(Vertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0},
     }};
     if (SUCCEEDED(hr)) {
         hr = device_->CreateInputLayout(elements.data(), static_cast<UINT>(elements.size()),
@@ -538,6 +546,15 @@ bool Renderer::CreateBufferResources(std::string& error) {
     target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (SUCCEEDED(hr)) hr = device_->CreateBlendState(&blendDesc, bakeBlend_.GetAddressOf());
+    // Translucent context contributes only to the color target. Preserve
+    // the surface ID, normal and depth used by picking and projection.
+    blendDesc.IndependentBlendEnable = TRUE;
+    if (SUCCEEDED(hr)) hr = device_->CreateBlendState(&blendDesc, contextBlend_.GetAddressOf());
+    D3D11_DEPTH_STENCIL_DESC depth{};
+    depth.DepthEnable = TRUE;
+    depth.DepthFunc = D3D11_COMPARISON_LESS;
+    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    if (SUCCEEDED(hr)) hr = device_->CreateDepthStencilState(&depth, readOnlyDepth_.GetAddressOf());
     if (FAILED(hr)) {
         error = HrError("Could not create D3D11 pipeline state", hr);
         return false;
@@ -566,6 +583,8 @@ bool Renderer::SetMesh(const Mesh& mesh, std::string& error) {
     std::vector<std::uint8_t> hidden(mesh.TriangleCount(), 0);
     std::vector<std::uint8_t> selected(mesh.TriangleCount(), 0);
     std::vector<std::uint32_t> selection(mesh.TriangleCount(), 0);
+    for (std::size_t i = 0; i < selection.size(); ++i)
+        selection[i] = mesh.OverlappingFaces()[i] ? 2u : 0u;
     ComPtr<ID3D11Buffer> vertexBuffer, indexBuffer, selectionBuffer;
     ComPtr<ID3D11ShaderResourceView> selectionSrv;
     D3D11_BUFFER_DESC desc{};
@@ -600,6 +619,7 @@ bool Renderer::SetMesh(const Mesh& mesh, std::string& error) {
     visibleIndices_ = std::move(visible);
     hiddenFaces_ = std::move(hidden);
     selectedFaces_ = std::move(selected);
+    overlappingFaces_ = mesh.OverlappingFaces();
     vertexBuffer_ = std::move(vertexBuffer);
     visibleIndexBuffer_ = std::move(indexBuffer);
     selectionBuffer_ = std::move(selectionBuffer);
@@ -641,8 +661,15 @@ bool Renderer::CreateMaterialSampler(const MaterialAppearance& appearance,
     return true;
 }
 
+static Vec3 BoundsCenter(const Mesh& mesh) {
+    const auto& a = mesh.BoundsMin();
+    const auto& b = mesh.BoundsMax();
+    return {(a.x+b.x)*0.5f, (a.y+b.y)*0.5f, (a.z+b.z)*0.5f};
+}
+
 bool Renderer::SetImportedModel(const ImportedModel& model, const std::size_t selectedSurface,
-                                const TextureImage& selectedTexture, std::string& error) {
+                                const TextureImage& selectedTexture, std::string& error,
+                                const Mesh* editingMesh, std::span<const std::size_t> group) {
     if (!device_ || selectedSurface >= model.surfaces.size()) {
         error = "Select a valid model surface before loading it.";
         return false;
@@ -661,12 +688,12 @@ bool Renderer::SetImportedModel(const ImportedModel& model, const std::size_t se
     // Prepare every CPU and GPU resource without disturbing the live scene.
     Renderer next;
     next.device_ = device_;
-    if (!next.SetMesh(surface.mesh, error) ||
+    if (!next.SetMesh(editingMesh ? *editingMesh : surface.mesh, error) ||
         !next.SetSourceAndWorkingTexture(selectedTexture, error) ||
         !CreateMaterialSampler(surface.appearance, next.editableSampler_, error)) return false;
     next.editableAppearance_ = surface.appearance;
     for (std::size_t i = 0; i < model.surfaces.size(); ++i) {
-        if (i == selectedSurface) continue;
+        if (i == selectedSurface || std::find(group.begin(), group.end(), i) != group.end()) continue;
         const ModelSurface& contextSurface = model.surfaces[i];
         // Reuse the checked upload path. The selected texture is never baked
         // into these buffers; their IDs are always zero in the capture.
@@ -678,6 +705,7 @@ bool Renderer::SetImportedModel(const ImportedModel& model, const std::size_t se
         asset.indexBuffer = std::move(geometry.visibleIndexBuffer_);
         asset.indexCount = static_cast<std::uint32_t>(contextSurface.mesh.Indices().size());
         asset.appearance = contextSurface.appearance;
+        asset.center = BoundsCenter(contextSurface.mesh);
         asset.sharesWorkingTexture = !surface.textureKey.empty() &&
             surface.textureKey == contextSurface.textureKey;
         if (!CreateMaterialSampler(asset.appearance, asset.sampler, error)) return false;
@@ -690,6 +718,7 @@ bool Renderer::SetImportedModel(const ImportedModel& model, const std::size_t se
     visibleIndices_ = std::move(next.visibleIndices_);
     hiddenFaces_ = std::move(next.hiddenFaces_);
     selectedFaces_ = std::move(next.selectedFaces_);
+    overlappingFaces_ = std::move(next.overlappingFaces_);
     vertexBuffer_ = std::move(next.vertexBuffer_);
     visibleIndexBuffer_ = std::move(next.visibleIndexBuffer_);
     selectionBuffer_ = std::move(next.selectionBuffer_);
@@ -767,6 +796,7 @@ bool Renderer::AddReferenceModel(const ImportedModel& model, std::string& error)
         asset.indexBuffer = std::move(geometry.visibleIndexBuffer_);
         asset.indexCount = static_cast<std::uint32_t>(surface.mesh.Indices().size());
         asset.appearance = surface.appearance;
+        asset.center = BoundsCenter(surface.mesh);
         if (!CreateMaterialSampler(asset.appearance, asset.sampler, error) ||
             !UploadRgbaTexture(surface.baseColor, false, asset.texture, asset.textureSrv, nullptr, error)) {
             return false;
@@ -799,7 +829,8 @@ void Renderer::UpdateVisibleIndexBuffer() {
 
 void Renderer::UpdateSelectionBuffer() {
     std::vector<std::uint32_t> values(std::max<std::size_t>(selectedFaces_.size(), 1), 0);
-    for (std::size_t i = 0; i < selectedFaces_.size(); ++i) values[i] = selectedFaces_[i] ? 1u : 0u;
+    for (std::size_t i = 0; i < selectedFaces_.size(); ++i)
+        values[i] = (selectedFaces_[i] ? 1u : 0u) | (overlappingFaces_[i] ? 2u : 0u);
     D3D11_BUFFER_DESC desc{};
     desc.ByteWidth = static_cast<UINT>(values.size() * sizeof(std::uint32_t));
     desc.Usage = D3D11_USAGE_DEFAULT;
@@ -1205,12 +1236,12 @@ void Renderer::RenderViewportRegion(const std::uint32_t width, const std::uint32
     context_->ClearRenderTargetView(idRtv_.Get(), zero.data());
     context_->ClearRenderTargetView(normalRtv_.Get(), zero.data());
     context_->ClearDepthStencilView(depthDsv_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-    DrawScene(width, height, camera, minimumUv, maximumUv);
+    DrawScene(width, height, camera, minimumUv, maximumUv, true);
 }
 
 void Renderer::DrawScene(const std::uint32_t width, const std::uint32_t height,
                           const CameraState& camera, const Vec2& minimumUv,
-                          const Vec2& maximumUv) {
+                          const Vec2& maximumUv, const bool overlays) {
     D3D11_MAPPED_SUBRESOURCE mapped{};
     ShaderConstants constants{};
     if (SUCCEEDED(context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1242,6 +1273,8 @@ void Renderer::DrawScene(const std::uint32_t width, const std::uint32_t height,
                   constants.baseColorFactor);
         constants.materialParameters[0] = static_cast<float>(editableAppearance_.alphaMode);
         constants.materialParameters[1] = editableAppearance_.alphaCutoff;
+        constants.materialParameters[2] = overlays && showVertexColors_ ? 1.0f : 0.0f;
+        constants.materialParameters[3] = overlays && showOverlaps_ ? 1.0f : 0.0f;
         std::memcpy(mapped.pData, &constants, sizeof(constants));
         context_->Unmap(constants_.Get(), 0);
     }
@@ -1294,13 +1327,30 @@ void Renderer::DrawScene(const std::uint32_t width, const std::uint32_t height,
         context_->DrawIndexed(asset.indexCount, 0, 0);
         context_->PSSetShaderResources(0, 1, nullResources);
     };
-    if (!importedContextAssets_.empty()) {
-        context_->PSSetShader(referencePs_.Get(), nullptr, 0);
-        for (const auto& asset : importedContextAssets_) drawContext(asset);
-    }
-    if (referenceAssetsVisible_) {
-        context_->PSSetShader(referencePs_.Get(), nullptr, 0);
-        for (const auto& asset : referenceAssets_) drawContext(asset);
+    context_->PSSetShader(referencePs_.Get(), nullptr, 0);
+    std::vector<const ReferenceGpuAsset*> translucent;
+    const auto drawOpaque = [&](const auto& assets) {
+        for (const auto& asset : assets) {
+            if (asset.appearance.alphaMode == MaterialAlphaMode::Blend) translucent.push_back(&asset);
+            else drawContext(asset);
+        }
+    };
+    drawOpaque(importedContextAssets_);
+    if (referenceAssetsVisible_) drawOpaque(referenceAssets_);
+    if (!translucent.empty()) {
+        const auto depth = [&](const Vec3& p) {
+            const auto& eye = constants.cameraPosition;
+            return p.x * (camera.target.x - eye[0]) + p.y * (camera.target.y - eye[1]) +
+                   p.z * (camera.target.z - eye[2]);
+        };
+        std::stable_sort(translucent.begin(), translucent.end(), [&](auto a, auto b) {
+            return depth(a->center) > depth(b->center);
+        });
+        context_->OMSetDepthStencilState(readOnlyDepth_.Get(), 0);
+        context_->OMSetBlendState(contextBlend_.Get(), nullptr, 0xffffffffu);
+        for (const auto* asset : translucent) drawContext(*asset);
+        context_->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+        context_->OMSetDepthStencilState(nullptr, 0);
     }
     context_->PSSetShaderResources(0, 4, nullResources);
 }

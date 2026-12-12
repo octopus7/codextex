@@ -237,11 +237,141 @@ const cgltf_texture_view* BaseTexture(const cgltf_material* material) {
         &material->pbr_metallic_roughness.base_color_texture : nullptr;
 }
 
+using Matrix = std::array<float, 16>;
+
+Matrix WorldMatrix(const cgltf_node& node) {
+    Matrix m;
+    cgltf_node_transform_world(&node, m.data());
+    for (float value : m) Require(std::isfinite(value), "node transform is non-finite.");
+    Require(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1, "node matrix is not affine.");
+    return m;
+}
+
+std::vector<Matrix> JointMatrices(const cgltf_skin* skin) {
+    if (!skin) return {};
+    Require(skin->joints_count && skin->joints_count <= 65536, "invalid skinned mesh joint count.");
+    const auto* binds = skin->inverse_bind_matrices;
+    Require(!binds || (binds->type == cgltf_type_mat4 && binds->component_type == cgltf_component_type_r_32f &&
+            binds->count >= skin->joints_count), "invalid inverse bind matrices.");
+    std::vector<Matrix> palette(skin->joints_count);
+    for (std::size_t i = 0; i < skin->joints_count; ++i) {
+        Require(skin->joints[i] != nullptr, "skin has a missing joint.");
+        auto world = WorldMatrix(*skin->joints[i]);
+        if (!binds) {
+            palette[i] = world;
+            continue;
+        }
+        Matrix bind;
+        ReadFloats(*binds, i, bind.data(), 16);
+        Require(bind[3] == 0 && bind[7] == 0 && bind[11] == 0 && bind[15] == 1,
+                "inverse bind matrix is not affine.");
+        // glTF matrices are column-major. The mesh node's own transform does
+        // not participate in the joint world * inverse bind product.
+        for (int col = 0; col < 4; ++col)
+            for (int row = 0; row < 4; ++row)
+                for (int k = 0; k < 4; ++k)
+                    palette[i][col * 4 + row] += world[k * 4 + row] * bind[col * 4 + k];
+    }
+    return palette;
+}
+
+struct InfluenceSet {
+    const cgltf_accessor* joints{};
+    const cgltf_accessor* weights{};
+};
+
+std::vector<InfluenceSet> SkinAttributes(const cgltf_primitive& primitive) {
+    std::vector<InfluenceSet> sets;
+    for (std::size_t i = 0; i < primitive.attributes_count; ++i) {
+        const auto& a = primitive.attributes[i];
+        if (a.type != cgltf_attribute_type_joints && a.type != cgltf_attribute_type_weights) continue;
+        Require(a.index >= 0 && std::size_t(a.index) < primitive.attributes_count &&
+                a.data->type == cgltf_type_vec4, "invalid skinned vertex attribute.");
+        const auto type = a.data->component_type;
+        const bool integer = type == cgltf_component_type_r_8u || type == cgltf_component_type_r_16u;
+        const bool joints = a.type == cgltf_attribute_type_joints;
+        Require(joints ? integer && !a.data->normalized :
+                (integer && a.data->normalized) || type == cgltf_component_type_r_32f,
+                "invalid joint index or weight format.");
+        if (sets.size() <= std::size_t(a.index)) sets.resize(std::size_t(a.index) + 1);
+        auto& slot = joints ? sets[a.index].joints : sets[a.index].weights;
+        Require(!slot, "duplicate skinned mesh attribute.");
+        slot = a.data;
+    }
+    Require(!sets.empty(), "skinned mesh has no JOINTS_0 and WEIGHTS_0.");
+    for (const auto& set : sets)
+        Require(set.joints && set.weights, "skinned mesh requires paired JOINTS and WEIGHTS.");
+    return sets;
+}
+
+Matrix SkinMatrix(std::size_t index, const std::vector<InfluenceSet>& sets,
+                  const std::vector<Matrix>& palette) {
+    Matrix result{};
+    float sum = 0;
+    for (auto set : sets) {
+        float joints[4], weights[4];
+        ReadFloats(*set.joints, index, joints, 4);
+        ReadFloats(*set.weights, index, weights, 4);
+        for (int i = 0; i < 4; ++i) {
+            const auto joint = static_cast<std::size_t>(joints[i]);
+            Require(joint < palette.size() && weights[i] >= 0 && weights[i] <= 1,
+                    "invalid joint index or skin weight.");
+            if (!weights[i]) continue;
+            sum += weights[i];
+            for (int k = 0; k < 16; ++k) result[k] += palette[joint][k] * weights[i];
+        }
+    }
+    Require(sum > 0, "skinned vertex has no positive weights.");
+    for (auto& component : result) component /= sum;
+    return result;
+}
+
+struct MorphDelta {
+    const cgltf_accessor* accessor;
+    float weight;
+    bool normal;
+};
+
+std::vector<MorphDelta> MorphDeltas(const cgltf_node& node, const cgltf_primitive& primitive) {
+    std::vector<MorphDelta> deltas;
+    const auto* weights = node.weights ? node.weights : node.mesh->weights;
+    for (std::size_t i = 0; i < primitive.targets_count; ++i) {
+        const auto& target = primitive.targets[i];
+        const float weight = weights ? weights[i] : 0;
+        Require(std::isfinite(weight), "non-finite morph weight.");
+        for (std::size_t j = 0; j < target.attributes_count; ++j) {
+            const auto& a = target.attributes[j];
+            if (a.type != cgltf_attribute_type_position && a.type != cgltf_attribute_type_normal) continue;
+            Require(a.data->type == cgltf_type_vec3, "morph deltas must be VEC3.");
+            if (weight != 0) deltas.push_back({a.data, weight, a.type == cgltf_attribute_type_normal});
+        }
+    }
+    return deltas;
+}
+
+// Apply the inverse transpose of the actual per-vertex transform, including
+// nonuniform scales. Return the orientation so mirrored faces can be reversed.
+bool TransformVertex(Vertex& vertex, const Matrix& m, const float* p, const float* n) {
+    const Vec3 c0 = Cross({m[4], m[5], m[6]}, {m[8], m[9], m[10]});
+    const Vec3 c1 = Cross({m[8], m[9], m[10]}, {m[0], m[1], m[2]});
+    const Vec3 c2 = Cross({m[0], m[1], m[2]}, {m[4], m[5], m[6]});
+    const double det = double(m[0]) * c0.x + double(m[1]) * c0.y + double(m[2]) * c0.z;
+    Require(std::isfinite(det) && std::abs(det) > 1e-20, "singular or invalid pose transform.");
+    vertex.position = {m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+                       m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+                       m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]};
+    if (n) {
+        const float sign = det < 0 ? -1.0f : 1.0f;
+        vertex.normal = Normalize({sign * (c0.x * n[0] + c1.x * n[1] + c2.x * n[2]),
+                                   sign * (c0.y * n[0] + c1.y * n[1] + c2.y * n[2]),
+                                   sign * (c0.z * n[0] + c1.z * n[1] + c2.z * n[2])});
+    }
+    return det < 0;
+}
+
 void AppendPrimitive(const cgltf_node& node, const cgltf_primitive& primitive,
-                     SurfaceBuilder& surface, std::size_t& totalTriangles) {
-    Require(!node.skin, "skinned meshes are unsupported; export a mesh with the desired pose applied.");
+                     SurfaceBuilder& surface, std::size_t& totalTriangles, const std::vector<Matrix>& palette) {
     Require(!node.has_mesh_gpu_instancing, "EXT_mesh_gpu_instancing is unsupported; realize instances before export.");
-    Require(primitive.targets_count == 0, "morph targets are unsupported; apply the desired shape before export.");
     Require(!primitive.has_draco_mesh_compression,
             "KHR_draco_mesh_compression is unsupported; export uncompressed GLB.");
     Require(primitive.type == cgltf_primitive_type_triangles ||
@@ -259,7 +389,10 @@ void AppendPrimitive(const cgltf_node& node, const cgltf_primitive& primitive,
     Require(!normals || normals->type == cgltf_type_vec3, "NORMAL attribute must be VEC3.");
     Require(!uvs || uvs->type == cgltf_type_vec2, "TEXCOORD attribute must be VEC2.");
     surface.hasUvs &= uvs != nullptr;
-    surface.hasVertexColors |= cgltf_find_accessor(&primitive, cgltf_attribute_type_color, 0) != nullptr;
+    const auto* colors = cgltf_find_accessor(&primitive, cgltf_attribute_type_color, 0);
+    Require(!colors || colors->type == cgltf_type_vec3 || colors->type == cgltf_type_vec4,
+            "COLOR_0 must be VEC3 or VEC4.");
+    surface.hasVertexColors |= colors != nullptr;
 
     const auto count = primitive.indices ? primitive.indices->count : positions->count;
     Require(count >= 3 && (primitive.type != cgltf_primitive_type_triangles || count % 3 == 0),
@@ -268,18 +401,9 @@ void AppendPrimitive(const cgltf_node& node, const cgltf_primitive& primitive,
     Require(triangles <= MaxImportedTriangles - totalTriangles, "model exceeds the 2,000,000 triangle limit.");
     totalTriangles += triangles;
     surface.vertices.reserve(surface.vertices.size() + triangles * 3);
-    float m[16];
-    cgltf_node_transform_world(&node, m);
-    for (float value : m) Require(std::isfinite(value), "node transform is non-finite.");
-    Require(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1,
-            "node matrix is not an affine transform.");
-    const Vec3 c0 = Cross({m[4], m[5], m[6]}, {m[8], m[9], m[10]});
-    const Vec3 c1 = Cross({m[8], m[9], m[10]}, {m[0], m[1], m[2]});
-    const Vec3 c2 = Cross({m[0], m[1], m[2]}, {m[4], m[5], m[6]});
-    const double determinant = double(m[0]) * c0.x + double(m[1]) * c0.y + double(m[2]) * c0.z;
-    Require(std::isfinite(determinant) && std::abs(determinant) > 1e-20,
-            "node has a singular or invalid transform; apply a non-zero scale before export.");
-    const float sign = determinant < 0 ? -1.0f : 1.0f;
+    const auto world = node.skin ? Matrix{} : WorldMatrix(node);
+    const auto sets = node.skin ? SkinAttributes(primitive) : std::vector<InfluenceSet>{};
+    const auto morphs = MorphDeltas(node, primitive);
 
     for (std::size_t triangle = 0; triangle < triangles; ++triangle) {
         std::size_t corners[3];
@@ -291,25 +415,27 @@ void AppendPrimitive(const cgltf_node& node, const cgltf_primitive& primitive,
         } else {
             corners[0] = 0; corners[1] = triangle + 1; corners[2] = triangle + 2;
         }
-        if (determinant < 0) std::swap(corners[1], corners[2]);
+        int mirrored = 0;
         Vertex vertices[3]{};
         for (std::size_t corner = 0; corner < 3; ++corner) {
             const auto index = primitive.indices ? cgltf_accessor_read_index(primitive.indices, corners[corner]) : corners[corner];
             Require(index < positions->count, "triangle index is outside POSITION bounds.");
-            float p[3];
+            float p[3], n[3]{};
             ReadFloats(*positions, index, p, 3);
+            if (normals) ReadFloats(*normals, index, n, 3);
+            for (const auto& delta : morphs) {
+                float d[3];
+                ReadFloats(*delta.accessor, index, d, 3);
+                auto* attribute = delta.normal ? n : p;
+                for (int k = 0; k < 3; ++k) attribute[k] += d[k] * delta.weight;
+            }
             auto& vertex = vertices[corner];
-            vertex.position = {m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-                               m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-                               m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]};
-            Require(std::isfinite(vertex.position.x) && std::isfinite(vertex.position.y) &&
-                    std::isfinite(vertex.position.z), "transformed position is non-finite.");
-            if (normals) {
-                float n[3];
-                ReadFloats(*normals, index, n, 3);
-                vertex.normal = Normalize({sign * (c0.x * n[0] + c1.x * n[1] + c2.x * n[2]),
-                                           sign * (c0.y * n[0] + c1.y * n[1] + c2.y * n[2]),
-                                           sign * (c0.z * n[0] + c1.z * n[1] + c2.z * n[2])});
+            const auto m = node.skin ? SkinMatrix(index, sets, palette) : world;
+            mirrored += TransformVertex(vertex, m, p, normals ? n : nullptr);
+            if (colors) {
+                float rgba[4]{1,1,1,1};
+                ReadFloats(*colors, index, rgba, colors->type == cgltf_type_vec4 ? 4 : 3);
+                std::transform(std::begin(rgba), std::end(rgba), vertex.color.begin(), VertexColorByte);
             }
             if (uvs) {
                 float uv[2];
@@ -324,6 +450,7 @@ void AppendPrimitive(const cgltf_node& node, const cgltf_primitive& primitive,
                 vertex.uv = {uv[0], uv[1]};
             }
         }
+        if (mirrored >= 2) std::swap(vertices[1], vertices[2]);
         if (!normals) {
             const auto& a = vertices[0].position;
             const auto& b = vertices[1].position;
@@ -427,11 +554,13 @@ bool LoadGlbModel(const std::filesystem::path& path, ImportedModel& model, std::
             visited[index] = true;
             for (std::size_t i = 0; i < node->children_count; ++i) pending.push_back(node->children[i]);
             if (!node->mesh) continue;
+            const auto palette = JointMatrices(node->skin);
             for (std::size_t i = 0; i < node->mesh->primitives_count; ++i) {
                 const auto& primitive = node->mesh->primitives[i];
                 auto [it, inserted] = byMaterial.try_emplace(primitive.material, builders.size());
                 if (inserted) builders.push_back({primitive.material});
-                AppendPrimitive(*node, primitive, builders[it->second], totalTriangles);
+                candidate.staticPose |= node->skin || primitive.targets_count;
+                AppendPrimitive(*node, primitive, builders[it->second], totalTriangles, palette);
             }
         }
         Require(totalTriangles > 0, "selected scene contains no triangle meshes.");
@@ -445,14 +574,13 @@ bool LoadGlbModel(const std::filesystem::path& path, ImportedModel& model, std::
                            "Material " + std::to_string(candidate.surfaces.size() + 1);
             Require(surface.mesh.AssignTriangles(path, std::move(builder.vertices), error), error);
             ApplyMaterial(builder.material, surface);
-            surface.editError = ValidateEditableSurface(surface.mesh, builder.hasUvs, surface.appearance);
-            if (builder.hasVertexColors) {
-                candidate.warnings.push_back(surface.name + ": vertex colors are not displayed; texture editing is disabled.");
-                surface.editError = "Vertex colors are unsupported; bake them into Base Color before editing.";
-            }
+            surface.authoredAlpha = surface.appearance.alphaMode;
+            surface.appearance.alphaMode = MaterialAlphaMode::Opaque;
+            surface.fixedRestriction = ValidateEditableSurface(surface.mesh, builder.hasUvs, surface.appearance);
+            surface.hasVertexColors = builder.hasVertexColors;
             if (builder.material && builder.material->has_pbr_specular_glossiness) {
                 candidate.warnings.push_back(surface.name + ": specular/glossiness material is unsupported.");
-                surface.editError = "Convert the specular/glossiness material to metallic/roughness Base Color before editing.";
+                surface.fixedRestriction = "Convert the specular/glossiness material to metallic/roughness Base Color before editing.";
             }
             const auto* view = BaseTexture(builder.material);
             const auto* texture = view ? view->texture : nullptr;
@@ -478,14 +606,28 @@ bool LoadGlbModel(const std::filesystem::path& path, ImportedModel& model, std::
                             const std::string_view uri(image->uri);
                             if (uri.starts_with("data:")) encoded = DecodeDataUri(uri, 128ull * 1024 * 1024);
                             else {
-                                cached.external = ResolveUri(path, uri);
-                                encoded = ReadFile(cached.external, 128ull * 1024 * 1024);
+                                const auto authored = ResolveUri(path, uri);
+                                const auto local = path.parent_path() / authored.filename();
+                                cached.external = authored;
+                                std::error_code ec;
+                                if (local != authored && std::filesystem::is_regular_file(local, ec)) {
+                                    try {
+                                        encoded = ReadFile(local, 128ull * 1024 * 1024);
+                                        std::string localError;
+                                        if (surface.baseColor.LoadEncoded(encoded, localError, MaxModelFileBytes - textureBytes))
+                                            cached.external = local;
+                                    } catch (const std::runtime_error&) {
+                                        // Try the authored URI if the portable copy is unreadable.
+                                    }
+                                }
+                                if (surface.baseColor.Empty()) encoded = ReadFile(authored, 128ull * 1024 * 1024);
                             }
                         } else {
                             throw std::runtime_error("image has no URI or buffer view.");
                         }
                         std::string decodeError;
-                        Require(surface.baseColor.LoadEncoded(encoded, decodeError, MaxModelFileBytes - textureBytes), decodeError);
+                        if (surface.baseColor.Empty())
+                            Require(surface.baseColor.LoadEncoded(encoded, decodeError, MaxModelFileBytes - textureBytes), decodeError);
                     } catch (const std::exception& failure) {
                         cached.warning = failure.what();
                         Require(1024ull * 1024 * 4 <= MaxModelFileBytes - textureBytes,
@@ -498,8 +640,10 @@ bool LoadGlbModel(const std::filesystem::path& path, ImportedModel& model, std::
                             "decoded material textures exceed the 512 MiB memory limit.");
                     surface.baseColor = original;
                 }
+                surface.hasBaseColorImage = cached.warning.empty();
                 surface.externalTexturePath = cached.external;
-                surface.textureKey = "glb-image:" + std::to_string(image - data->images);
+                surface.textureKey = cached.external.empty() ? "glb-image:" + std::to_string(image - data->images) :
+                                     TextureFileKey(cached.external);
                 if (!cached.warning.empty()) {
                     candidate.warnings.push_back(surface.name + ": " + cached.warning + " A white fallback is used.");
                     surface.baseColorMissing = true;
@@ -513,6 +657,7 @@ bool LoadGlbModel(const std::filesystem::path& path, ImportedModel& model, std::
             Require(surface.baseColor.Pixels().size() <= MaxModelFileBytes - textureBytes,
                     "decoded material textures exceed the 512 MiB memory limit.");
             textureBytes += surface.baseColor.Pixels().size();
+            RefreshSurfaceAlpha(surface);
             candidate.surfaces.push_back(std::move(surface));
         }
         model = std::move(candidate);

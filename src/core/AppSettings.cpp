@@ -134,6 +134,10 @@ bool LoadCodexRequestSettings(const std::filesystem::path& path,
                     if (const auto name = recent->find("surfaceName");
                         name != recent->end() && name->is_string())
                         settings.recentSurfaceName = name->get<std::string>();
+                    if (const auto group = recent->find("group"); group != recent->end() && group->is_array() &&
+                        group->size() <= 100'000 && std::all_of(group->begin(), group->end(),
+                            [](const auto& item) { return item.is_string(); }))
+                        settings.recentGroup = group->get<std::vector<std::string>>();
                 }
             }
             if (obj != recent->end() && obj->is_string() &&
@@ -208,6 +212,8 @@ bool SaveCodexRequestSettings(const std::filesystem::path& path,
             if (settings.recentSurfaceIndex >= 0) {
                 document["recentPrimaryAssets"]["surface"] = settings.recentSurfaceIndex;
                 document["recentPrimaryAssets"]["surfaceName"] = settings.recentSurfaceName;
+                if (!settings.recentGroup.empty())
+                    document["recentPrimaryAssets"]["group"] = settings.recentGroup;
             }
         }
         if (!settings.imageGenPromptHistory.empty()) {

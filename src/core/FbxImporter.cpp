@@ -74,24 +74,26 @@ bool ReadTexture(const std::filesystem::path& modelPath, const ufbx_scene& scene
         if (candidate.is_relative()) candidate = modelPath.parent_path() / candidate;
         candidates.push_back(candidate.lexically_normal());
     };
-    append(texture.relative_filename);
-    append(texture.filename);
-    append(texture.absolute_filename);
-    // Exporters often leave an absolute path from the author's machine. A
-    // colocated image with the same filename is a useful portable fallback.
-    if (texture.filename.length) {
-        candidates.push_back(modelPath.parent_path() / TexturePath(texture.filename).filename());
+    // Exporters sometimes put an absolute path in RelativeFilename. Prefer the
+    // portable copy, even when the original project is still on this machine.
+    const auto name = texture.relative_filename.length ? texture.relative_filename :
+                      texture.filename.length ? texture.filename : texture.absolute_filename;
+    const auto portable = modelPath.parent_path() / TexturePath(name).filename();
+    for (bool relative : {true, false}) {
+        for (auto file : {texture.relative_filename, texture.filename, texture.absolute_filename})
+            if (file.length && TexturePath(file).is_relative() == relative) append(file);
     }
     if (!candidates.empty()) {
         // Keep missing-image references shared as well, so relinking one PNG
         // repairs every material that refers to the same authored image.
-        std::error_code filesystemError;
-        const auto canonical = std::filesystem::weakly_canonical(candidates.front(), filesystemError);
-        surface.textureKey = "file:" + PathKey(filesystemError ? candidates.front() : canonical);
+        surface.textureKey = TextureFileKey(candidates.front());
     } else {
         surface.textureKey = "fbx:external:" + PathKey(modelPath) + ":" +
             std::to_string(texture.has_file ? texture.file_index : texture.element_id);
     }
+    // Preserve the authored key above for missing images in distinct subfolders.
+    if (name.length && (candidates.empty() || candidates.front() != portable))
+        candidates.insert(candidates.begin(), portable);
     for (const auto& candidate : candidates) {
         std::error_code filesystemError;
         if (!std::filesystem::is_regular_file(candidate, filesystemError)) continue;
@@ -110,27 +112,12 @@ bool ReadTexture(const std::filesystem::path& modelPath, const ufbx_scene& scene
         }
         if (surface.baseColor.LoadEncoded(encoded, error, remainingTextureBytes)) {
             surface.externalTexturePath = candidate;
-            auto canonical = std::filesystem::weakly_canonical(candidate, filesystemError);
-            surface.textureKey = "file:" + PathKey(filesystemError ? candidate : canonical);
+            surface.textureKey = TextureFileKey(candidate);
             return true;
         }
     }
     if (error.empty()) error = "Base Color image could not be found or decoded.";
     return false;
-}
-
-void SetAlphaMode(ModelSurface& surface) {
-    bool hasTransparent = false;
-    bool hasPartialAlpha = surface.appearance.baseColorFactor[3] < 1.0f;
-    const auto& pixels = surface.baseColor.Pixels();
-    for (std::size_t index = 3; index < pixels.size(); index += 4) {
-        hasTransparent |= pixels[index] < 255;
-        hasPartialAlpha |= pixels[index] != 0 && pixels[index] != 255;
-    }
-    // FBX has no standardized MASK/BLEND flag. Binary image alpha can safely
-    // use a cutout; fractional opacity requires the restricted blend path.
-    surface.appearance.alphaMode = hasPartialAlpha ? MaterialAlphaMode::Blend :
-        hasTransparent ? MaterialAlphaMode::Mask : MaterialAlphaMode::Opaque;
 }
 
 bool PrepareMaterial(const std::filesystem::path& path, const ufbx_scene& scene,
@@ -202,7 +189,7 @@ bool PrepareMaterial(const std::filesystem::path& path, const ufbx_scene& scene,
             if (!ReadTexture(path, scene, *pending.texture, surface, textureError, remainingTextureBytes)) {
                 warnings.push_back(surface.name + ": " + textureError + " A white fallback texture is displayed.");
                 surface.baseColorMissing = true;
-            }
+            } else surface.hasBaseColorImage = true;
         }
     }
     if (surface.baseColor.Empty()) {
@@ -212,7 +199,7 @@ bool PrepareMaterial(const std::filesystem::path& path, const ufbx_scene& scene,
         }
         MakeFallbackTexture(surface.baseColor);
     }
-    SetAlphaMode(surface);
+    surface.inferAlpha = true;
     return true;
 }
 
@@ -239,23 +226,30 @@ bool ImportScene(const std::filesystem::path& path, const ufbx_scene& scene,
     for (const auto* node : scene.nodes) {
         if (!node->mesh || !node->mesh->num_triangles) continue;
         const auto& mesh = *node->mesh;
-        if (mesh.skin_deformers.count || mesh.blend_deformers.count || mesh.cache_deformers.count) {
-            error = "FBX skinning, morph targets, and geometry caches are unsupported. Export an evaluated static mesh: " + Text(node->name);
+        if (mesh.cache_deformers.count) {
+            error = "FBX geometry caches are unsupported. Export an evaluated static mesh: " + Text(node->name);
             return false;
         }
+        if (!mesh.skinned_position.exists || !mesh.skinned_normal.exists) {
+            error = "FBX could not evaluate the default pose: " + Text(node->name);
+            return false;
+        }
+        result.staticPose |= mesh.skin_deformers.count || mesh.blend_deformers.count;
         if (mesh.num_triangles > MaxImportedTriangles - triangleCount) {
             error = "FBX exceeds the two-million-triangle import limit after expanding instances.";
             return false;
         }
         triangleCount += mesh.num_triangles;
-        const double determinant = ufbx_matrix_determinant(&node->geometry_to_world);
+        // ufbx evaluates skinned meshes in world space, morph-only meshes locally.
+        const auto& transform = mesh.skinned_is_local ? node->geometry_to_world : ufbx_identity_matrix;
+        const double determinant = ufbx_matrix_determinant(&transform);
         if (!std::isfinite(determinant) || determinant == 0.0) {
             error = "FBX node has a singular or non-finite transform: " + Text(node->name);
             return false;
         }
         // ufbx includes the determinant sign in its cofactor matrix, producing
         // the direction of inverse-transpose normals even for mirrored nodes.
-        const auto normalMatrix = ufbx_matrix_for_normals(&node->geometry_to_world);
+        const auto normalMatrix = ufbx_matrix_for_normals(&transform);
         std::vector<std::uint32_t> cornerIndices(mesh.max_face_triangles * 3);
         for (const auto& part : mesh.material_parts) {
             if (!part.num_triangles) continue;
@@ -273,10 +267,7 @@ bool ImportScene(const std::filesystem::path& path, const ufbx_scene& scene,
                 textureBytes += bytes;
             }
             auto& target = pending[it->second];
-            if (mesh.vertex_color.exists && target.surface.editError.empty()) {
-                target.surface.editError = "FBX vertex colors are unsupported. Bake vertex colors into Base Color before editing.";
-                result.warnings.push_back(target.surface.name + ": " + target.surface.editError);
-            }
+            target.surface.hasVertexColors |= mesh.vertex_color.exists;
             const auto* uvs = FindUvs(mesh, target.texture);
             target.hasUvs &= uvs && uvs->exists;
             for (const auto faceIndex : part.face_indices) {
@@ -290,16 +281,21 @@ bool ImportScene(const std::filesystem::path& path, const ufbx_scene& scene,
                     for (std::uint32_t corner = 0; corner < 3; ++corner) {
                         const auto orderedCorner = determinant < 0.0 && corner > 0 ? 3 - corner : corner;
                         const auto index = cornerIndices[triangle * 3 + orderedCorner];
-                        const auto position = ufbx_transform_position(&node->geometry_to_world,
-                            ufbx_get_vertex_vec3(&mesh.vertex_position, index));
+                        const auto position = ufbx_transform_position(&transform,
+                            ufbx_get_vertex_vec3(&mesh.skinned_position, index));
                         const auto transformedNormal = ufbx_transform_direction(&normalMatrix,
-                            ufbx_get_vertex_vec3(&mesh.vertex_normal, index));
+                            ufbx_get_vertex_vec3(&mesh.skinned_normal, index));
                         if (!Finite(position) || !Finite(transformedNormal)) {
                             error = "FBX geometry contains non-finite or excessively large coordinates.";
                             return false;
                         }
                         const auto normal = ufbx_vec3_normalize(transformedNormal);
                         Vertex vertex{Convert(position), Convert(normal), {}};
+                        if (mesh.vertex_color.exists) {
+                            const auto c = ufbx_get_vertex_vec4(&mesh.vertex_color, index);
+                            vertex.color = {VertexColorByte(c.x), VertexColorByte(c.y),
+                                            VertexColorByte(c.z), VertexColorByte(c.w)};
+                        }
                         if (uvs && uvs->exists) {
                             const auto uv = ufbx_get_vertex_vec2(uvs, index);
                             auto transformedUv = ufbx_vec3{uv.x, uv.y, 0.0};
@@ -329,6 +325,8 @@ bool ImportScene(const std::filesystem::path& path, const ufbx_scene& scene,
         if (target.surface.editError.empty()) {
             target.surface.editError = ValidateEditableSurface(target.surface.mesh, target.hasUvs, target.surface.appearance);
         }
+        target.surface.fixedRestriction = target.surface.editError;
+        RefreshSurfaceAlpha(target.surface);
         result.surfaces.push_back(std::move(target.surface));
     }
     return true;
@@ -364,7 +362,7 @@ bool LoadFbxModel(const std::filesystem::path& path, ImportedModel& model, std::
         options.generate_missing_normals = true;
         options.use_blender_pbr_material = true;
         options.load_external_files = false;
-        options.skip_skin_vertices = true;
+        options.evaluate_skinning = true;
         options.index_error_handling = UFBX_INDEX_ERROR_HANDLING_ABORT_LOADING;
         options.node_depth_limit = 512;
         options.temp_allocator.memory_limit = MaxModelFileBytes;

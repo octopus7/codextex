@@ -554,9 +554,10 @@ bool Application::SelectUiLanguage(const UiLanguage language) {
 
 void Application::DrawUi() {
     PollModelImport();
+    const bool popupOpen = openImportPopup_ || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
     const KeyboardShortcutContext shortcutContext{
-        !activeProjectionId_.has_value(), textureLoaded_,
-        textureHistory_.CanUndo(), textureHistory_.CanRedo()};
+        !popupOpen && !activeProjectionId_.has_value(), !popupOpen && textureLoaded_,
+        !popupOpen && textureHistory_.CanUndo(), !popupOpen && textureHistory_.CanRedo()};
     for (const KeyboardCommand command : PollKeyboardShortcuts(shortcutContext)) {
         switch (command) {
         case KeyboardCommand::OpenObj: OpenObj(); break;
@@ -652,8 +653,10 @@ void Application::DrawViewport() {
                            std::max(ImGui::GetContentRegionAvail().y, 1.0f)};
             renderer_.SetOriginalTexturePreview(mainOriginalTexturePreview_);
             renderer_.SetProjectionPreviewMode(ProjectionPreviewMode::Disabled);
+            renderer_.SetMeshOverlays(meshLoaded_ && importedModel_ && showVertexColors_, showUvOverlaps_);
             renderer_.RenderViewport(static_cast<std::uint32_t>(available.x),
                                      static_cast<std::uint32_t>(available.y), camera_);
+            renderer_.SetMeshOverlays(false, false);
             const ImVec2 topLeft = ImGui::GetCursorScreenPos();
             const ImVec2 afterCanvas{topLeft.x, topLeft.y + available.y};
             ImGui::Image(reinterpret_cast<ImTextureID>(renderer_.ViewportTexture()),
@@ -1002,19 +1005,23 @@ void Application::DrawTools() {
     ImGui::Begin(windowLabel.c_str());
     ProjectionTab* tab = ActiveProjectionTab();
     if (tab == nullptr) {
-        if (ImGui::Button(Tr("Open Model"))) OpenObj();
-        ImGui::SameLine();
-        if (ImGui::Button(Tr("Open Texture PNG"))) OpenTexture();
-        if (RecentPrimaryAssetsAvailable()) {
-            ImGui::SameLine();
-            if (ImGui::Button(Tr("Load last files"))) OpenRecentPrimaryAssets();
-        }
+        const auto& style = ImGui::GetStyle();
+        const float half = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
+        const bool wide = half > std::max(ImGui::CalcTextSize(Tr("Open Model")).x,
+            ImGui::CalcTextSize(Tr("Open Texture PNG")).x) + 2 * style.FramePadding.x;
+        ImGui::BeginDisabled(modelImportFuture_.valid() || pendingModel_.has_value());
+        if (ImGui::Button(Tr("Open Model"), {wide ? half : -1.0f,0})) OpenObj();
+        if (wide) ImGui::SameLine();
+        if (ImGui::Button(Tr("Open Texture PNG"), {-1,0})) OpenTexture();
+        if (RecentPrimaryAssetsAvailable() && ImGui::Button(Tr("Load last files"), {-1,0}))
+            OpenRecentPrimaryAssets();
+        ImGui::EndDisabled();
         if (meshLoaded_) {
-            ImGui::Text(Tr("Model: %s"), Narrow(mesh_.SourcePath().filename()).c_str());
+            ImGui::TextWrapped(Tr("Model: %s"), Narrow(mesh_.SourcePath().filename()).c_str());
             ImGui::Text(Tr("Triangles: %zu"), mesh_.TriangleCount());
         }
         if (textureLoaded_) {
-            ImGui::Text(Tr("Texture: %s (%ux%u)"), texturePath_.empty() ? Tr("Imported Base Color") : Narrow(texturePath_.filename()).c_str(),
+            ImGui::TextWrapped(Tr("Texture: %s (%ux%u)"), texturePath_.empty() ? Tr("Imported Base Color") : Narrow(texturePath_.filename()).c_str(),
                         sourceTexture_.Width(), sourceTexture_.Height());
         }
     } else {
@@ -1046,6 +1053,7 @@ void Application::DrawTools() {
         ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
         HelpIcon("UvOverlapWarning",
                  Tr("Shared or mirrored UVs may let the opposite local-X side overwrite the bake."));
+        if (!tab) ImGui::Checkbox(Tr("Highlight overlapping faces"), &showUvOverlaps_);
     }
 
     SectionHeaderWithHelp(
@@ -1618,6 +1626,7 @@ bool Application::OpenObj() {
     if (!renderer_.SetMesh(mesh, error)) { SetStatus(error, true); return false; }
     ClearProjectionTabs();
     importedModel_.reset();
+    showVertexColors_ = showUvOverlaps_ = false;
     mesh_ = std::move(mesh);
     meshLoaded_ = true;
     renderer_.SetLocalSideFilter(LocalSideFilter::Both);
@@ -1636,9 +1645,11 @@ bool Application::OpenObj() {
 }
 
 bool Application::OpenTexture() {
-    if (textureHistory_.IsDirty() && !CanClose()) return false;
     const auto path = OpenFileDialog("Open Base Color PNG", L"PNG image (*.png)\0*.png\0\0");
     if (path.empty()) return false;
+    if (importedModel_)
+        return ActivateModelSurface(selectedModelSurface_, nullptr, path, editingGroup_.size() > 1);
+    if (textureHistory_.IsDirty() && !CanClose()) return false;
     TextureImage image;
     std::string error;
     if (!image.LoadPng(path, error) ||
@@ -1650,19 +1661,10 @@ bool Application::OpenTexture() {
     sourceTexture_ = std::move(image);
     mainOriginalTexturePreview_ = false;
     texturePath_ = path;
+    confirmTexturePath_ = false;
     textureLoaded_ = true;
     textureHistory_.Clear();
     ++textureRevision_;
-    if (importedModel_) {
-        auto& surface = importedModel_->surfaces[selectedModelSurface_];
-        const auto key = surface.textureKey;
-        for (auto& item : importedModel_->surfaces) {
-            if (&item == &surface || (!key.empty() && item.textureKey == key)) {
-                item.baseColor = sourceTexture_;
-                item.externalTexturePath = path;
-            }
-        }
-    }
     SetStatus("Texture PNG loaded.");
     RememberRecentPrimaryAssets();
     return true;
@@ -1687,6 +1689,9 @@ void Application::RememberRecentPrimaryAssets() {
     settingsToSave.recentTexturePath = texturePath_;
     settingsToSave.recentSurfaceIndex = importedModel_ ? static_cast<std::int64_t>(selectedModelSurface_) : -1;
     settingsToSave.recentSurfaceName = importedModel_ ? importedModel_->surfaces[selectedModelSurface_].name : "";
+    settingsToSave.recentGroup.clear();
+    if (importedModel_ && editingGroup_.size() > 1)
+        for (auto i : editingGroup_) settingsToSave.recentGroup.push_back(importedModel_->surfaces[i].name);
     std::string error;
     if (!SaveCodexRequestSettings(settingsPath_, settingsToSave, error)) {
         settingsMessage_ = error;
@@ -1699,6 +1704,7 @@ void Application::RememberRecentPrimaryAssets() {
     codexSettings_.recentTexturePath = settingsToSave.recentTexturePath;
     codexSettings_.recentSurfaceIndex = settingsToSave.recentSurfaceIndex;
     codexSettings_.recentSurfaceName = settingsToSave.recentSurfaceName;
+    codexSettings_.recentGroup = settingsToSave.recentGroup;
     settingsLoadedFromDisk_ = true;
     settingsMessage_.clear();
 }
@@ -1742,6 +1748,7 @@ bool Application::OpenRecentPrimaryAssets() {
     mesh_ = std::move(mesh);
     sourceTexture_ = std::move(texture);
     texturePath_ = texturePath;
+    confirmTexturePath_ = showVertexColors_ = showUvOverlaps_ = false;
     meshLoaded_ = true;
     textureLoaded_ = true;
     mainOriginalTexturePreview_ = false;
@@ -1849,7 +1856,9 @@ bool Application::RebuildReferenceAssets() {
 bool Application::SaveTexture(const bool choosePath) {
     if (!textureLoaded_) return false;
     std::filesystem::path path = texturePath_;
-    if (choosePath || path.empty()) {
+    if (choosePath || path.empty() || confirmTexturePath_) {
+        if (confirmTexturePath_ && !path.empty())
+            path = mesh_.SourcePath().parent_path() / (path.stem().wstring() + L"_edited.png");
         path = SaveFileDialog("Save Base Color PNG", L"PNG image (*.png)\0*.png\0\0", path);
         if (path.empty()) return false;
     }
@@ -1867,16 +1876,10 @@ bool Application::SaveTexture(const bool choosePath) {
         return false;
     }
     texturePath_ = path;
+    confirmTexturePath_ = false;
     textureHistory_.MarkSaved();
     if (importedModel_) {
-        auto& surface = importedModel_->surfaces[selectedModelSurface_];
-        const auto key = surface.textureKey;
-        for (auto& item : importedModel_->surfaces) {
-            if (&item == &surface || (!key.empty() && item.textureKey == key)) {
-                item.baseColor = current;
-                item.externalTexturePath = path;
-            }
-        }
+        UpdateGroupImage(*importedModel_, editingGroup_, current, path);
     }
     RememberRecentPrimaryAssets();
     SetStatus("Texture PNG saved. The source model is unchanged.");

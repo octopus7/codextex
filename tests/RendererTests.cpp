@@ -72,6 +72,75 @@ codextex::ModelSurface ImportTestSurface(const float left, const float right, co
 
 } // namespace
 
+TEST_CASE("WARP imported material groups pick both original surfaces and keep overlays out of captures") {
+    using namespace codextex;
+    HiddenWindow window;
+    Renderer renderer;
+    std::string error;
+    REQUIRE(renderer.Initialize(window.Get(), error, true));
+    ImportedModel model;
+    model.sourcePath = "test.glb";
+    for (int i = 0; i < 2; ++i) {
+        auto s = ImportTestSurface(float(i-1), float(i), 0, {255,0,0,255});
+        s.hasBaseColorImage = true;
+        s.textureKey = std::to_string(i);
+        auto vertices = s.mesh.Vertices();
+        for (auto& v : vertices) v.color = {0,255,0,255};
+        REQUIRE(s.mesh.AssignTriangles(model.sourcePath, std::move(vertices), error));
+        model.surfaces.push_back(std::move(s));
+    }
+    const auto group = MatchingMaterials(model, 0);
+    Mesh mesh;
+    REQUIRE(BuildEditingMesh(model, group, mesh, error));
+    REQUIRE(renderer.SetImportedModel(model, 0, model.surfaces[0].baseColor, error, &mesh, group));
+    CameraState camera;
+    camera.pitch = 0;
+    renderer.SetMeshOverlays(true, false);
+    renderer.RenderViewport(128, 128, camera);
+    CHECK(renderer.PickTriangle(32,64) < 4);
+    CHECK(renderer.PickTriangle(96,64) < 4);
+    TextureImage capture;
+    REQUIRE(renderer.CaptureFrame(camera, capture, error));
+    CHECK(capture.Pixels()[(64 * 128 + 32) * 4] == 255);
+    CHECK(capture.Pixels()[(64 * 128 + 32) * 4 + 1] == 0);
+}
+
+TEST_CASE("WARP imported blend context mixes color without erasing picks or bake coverage") {
+    HiddenWindow window;
+    codextex::Renderer renderer;
+    std::string error;
+    REQUIRE(renderer.Initialize(window.Get(), error, true));
+    codextex::ImportedModel model;
+    model.surfaces.push_back(ImportTestSurface(-1, 1, 0, {255, 0, 0, 255}));
+    model.surfaces.push_back(ImportTestSurface(-1, 1, 0.2f, {0, 0, 255, 128}));
+    auto& front = model.surfaces[1];
+    front.appearance.alphaMode = codextex::MaterialAlphaMode::Blend;
+    for (std::size_t i = 0; i < 256; ++i)
+        if (i % 16 < 8) front.baseColor.Pixels()[i * 4 + 3] = 0;
+    REQUIRE(renderer.SetImportedModel(model, 0, model.surfaces[0].baseColor, error));
+    codextex::CameraState camera;
+    camera.pitch = 0;
+    renderer.RenderViewport(128, 128, camera);
+    CHECK(renderer.PickTriangle(32, 64) < 2);
+    CHECK(renderer.PickTriangle(96, 64) < 2);
+    codextex::TextureImage capture;
+    REQUIRE(renderer.CaptureFrame(camera, capture, error));
+    const auto& p = capture.Pixels();
+    CHECK(p[(64 * 128 + 96) * 4] == 255);
+    CHECK(p[(64 * 128 + 32) * 4] > 175);
+    CHECK(p[(64 * 128 + 32) * 4 + 2] > 175);
+    CHECK(p[(64 * 128 + 32) * 4 + 2] < 200);
+    REQUIRE(renderer.SetProjectionImage(ImportTestTexture({0, 255, 0, 255}), error));
+    codextex::MaskImage mask;
+    mask.Resize(16, 16, true);
+    REQUIRE(renderer.SetMask(mask, 0));
+    REQUIRE(renderer.BakeProjection(75, error));
+    codextex::TextureImage baked;
+    REQUIRE(renderer.ReadWorkingTexture(baked, error));
+    CHECK(baked.Pixels()[(8 * 16 + 4) * 4 + 1] > 200);
+    CHECK(baked.Pixels()[(8 * 16 + 12) * 4 + 1] > 200);
+}
+
 TEST_CASE("WARP imported alpha-mask context occludes only opaque texels and is never baked") {
     HiddenWindow window;
     codextex::Renderer renderer;

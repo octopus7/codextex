@@ -235,6 +235,29 @@ TEST_CASE("GLB chooses UV1 and applies KHR texture transform", "[glb]") {
     CHECK(model.surfaces[0].editError.empty());
 }
 
+TEST_CASE("GLB combines separate identical embedded images only by choice", "[glb]") {
+    Fixture f;
+    f.EmbeddedTexture();
+    f.json["images"].push_back(f.json["images"][0]);
+    f.json["textures"].push_back({{"source",1}});
+    f.json["materials"].push_back(f.json["materials"][0]);
+    f.json["materials"][1]["pbrMetallicRoughness"]["baseColorTexture"]["index"] = 1;
+    auto& prim = f.json["meshes"][0]["primitives"];
+    prim.push_back(prim[0]);
+    prim[1]["material"] = 1;
+    codextex::ImportedModel model;
+    std::string error;
+    REQUIRE(codextex::LoadModel(f.Write("combine.glb"), model, error));
+    REQUIRE(model.surfaces.size() == 2);
+    CHECK(model.surfaces[0].textureKey != model.surfaces[1].textureKey);
+    auto matches = MatchingMaterials(model, 0);
+    REQUIRE(matches.size() == 2);
+    codextex::Mesh merged;
+    REQUIRE(BuildEditingMesh(model, matches, merged, error));
+    CHECK(merged.TriangleCount() == 2);
+    CHECK(merged.UvOverlapCount() == 1);
+}
+
 TEST_CASE("GLB reads external percent-encoded and data URI images", "[glb]") {
     ComScope com;
     Fixture fixture;
@@ -292,7 +315,11 @@ TEST_CASE("GLB reports missing textures and display-only UV or alpha limitations
     }
     SECTION("alpha blend") {
         fixture.json["materials"][0]["alphaMode"] = "BLEND";
+        fixture.json["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][3] = 0.5;
         expected = "Translucent";
+    }
+    SECTION("opaque image exported as blend") {
+        fixture.json["materials"][0]["alphaMode"] = "BLEND";
     }
     codextex::ImportedModel model;
     std::string error;
@@ -301,6 +328,26 @@ TEST_CASE("GLB reports missing textures and display-only UV or alpha limitations
     else CHECK(model.surfaces[0].editError.find(expected) != std::string::npos);
     CHECK(model.surfaces[0].baseColorMissing == missing);
     CHECK_FALSE(model.surfaces[0].baseColor.Empty());
+}
+
+TEST_CASE("GLB uses a colocated texture and recognizes the same external file across images", "[glb]") {
+    ComScope com;
+    Fixture f;
+    f.EmbeddedTexture();
+    f.json["images"] = Json::array({{{"uri","author/corners.png"}}, {{"uri","corners.png"}}});
+    f.json["textures"].push_back({{"source",1}});
+    f.json["materials"].push_back(f.json["materials"][0]);
+    f.json["materials"][1]["pbrMetallicRoughness"]["baseColorTexture"]["index"] = 1;
+    auto& primitives = f.json["meshes"][0]["primitives"];
+    primitives.push_back(primitives[0]);
+    primitives[1]["material"] = 1;
+    codextex::ImportedModel model;
+    std::string error;
+    REQUIRE(codextex::LoadModel(f.Write("portable.glb"), model, error));
+    REQUIRE(model.surfaces.size() == 2);
+    CHECK_FALSE(model.surfaces.front().baseColorMissing);
+    CHECK(model.surfaces.front().externalTexturePath == Directory() / "corners.png");
+    CHECK(model.surfaces[0].textureKey == model.surfaces[1].textureKey);
 }
 
 TEST_CASE("GLB rejects invalid or unsupported models without replacing the previous model", "[glb]") {
@@ -327,11 +374,7 @@ TEST_CASE("GLB rejects invalid or unsupported models without replacing the previ
         fixture.json["accessors"][0]["count"] = std::numeric_limits<std::uint64_t>::max();
         expected = "accessor";
     }
-    SECTION("morph targets") {
-        fixture.json["meshes"][0]["primitives"][0]["targets"] = Json::array({{{"POSITION", 0}}});
-        expected = "morph";
-    }
-    SECTION("skinned mesh") {
+    SECTION("skinned mesh without weights") {
         fixture.json["nodes"][0]["skin"] = 0;
         fixture.json["nodes"].push_back(Json::object());
         fixture.json["skins"] = Json::array({{{"joints", {1}}}});
@@ -349,6 +392,70 @@ TEST_CASE("GLB rejects invalid or unsupported models without replacing the previ
     CHECK(error.find(expected) != std::string::npos);
     CHECK(model.sourcePath == "previous.obj");
     CHECK(model.warnings == std::vector<std::string>{"preserved"});
+}
+
+TEST_CASE("GLB uses node morph weights before skinning in joint world space", "[glb]") {
+    Fixture f;
+    const auto joints = f.Accessor(std::array<std::uint8_t, 12>{}, "VEC4", 4, 5121);
+    const auto weights = f.Accessor(std::array<std::uint8_t, 12>{255,0,0,0,255,0,0,0,255,0,0,0}, "VEC4", 4, 5121);
+    f.json["accessors"][weights]["normalized"] = true;
+    const auto bind = f.Accessor(std::array<float, 16>{1,0,0,0,0,1,0,0,0,0,1,0,-1,0,0,1}, "MAT4", 16);
+    const auto delta = f.Accessor(std::array<float, 9>{2,0,0, 0,0,0, 0,0,0}, "VEC3", 3);
+    auto& prim = f.json["meshes"][0]["primitives"][0];
+    prim["attributes"]["JOINTS_0"] = joints;
+    prim["attributes"]["WEIGHTS_0"] = weights;
+    prim["targets"] = Json::array({{{"POSITION", delta}, {"NORMAL", delta}}});
+    f.json["meshes"][0]["weights"] = {0.25};
+    f.json["nodes"][0] = {{"mesh",0},{"skin",0},{"translation",{100,0,0}},{"weights",{0.5}}};
+    f.json["nodes"].push_back({{"translation",{3,0,0}},{"scale",{2,1,1}}});
+    f.json["scenes"][0]["nodes"] = {0,1};
+    f.json["skins"] = Json::array({{{"joints",{1}}, {"inverseBindMatrices",bind}}});
+    codextex::ImportedModel model;
+    std::string error;
+    SECTION("default pose") {
+        REQUIRE(codextex::LoadModel(f.Write("posed.glb"), model, error));
+        const auto& vertices = model.surfaces[0].mesh.Vertices();
+        CHECK(vertices[0].position.x == Catch::Approx(3));
+        CHECK(vertices[2].position.x == Catch::Approx(1));
+        CHECK(vertices[0].normal.x / vertices[0].normal.z == Catch::Approx(0.5));
+    }
+    SECTION("mesh default without a skin") {
+        f.json["nodes"][0] = {{"mesh",0}};
+        REQUIRE(codextex::LoadModel(f.Write("morph.glb"), model, error));
+        CHECK(model.surfaces[0].mesh.Vertices()[0].position.x == Catch::Approx(0.5));
+    }
+    SECTION("joint index outside skin") {
+        f.binary[f.json["bufferViews"][joints]["byteOffset"].get<std::size_t>()] = 1;
+        CHECK_FALSE(codextex::LoadModel(f.Write("bad-joint.glb"), model, error));
+        CHECK(error.find("joint") != std::string::npos);
+    }
+    SECTION("additional normalized influences use the full palette without inverse binds") {
+        f.json["skins"][0] = {{"joints",{1,2}}};
+        f.json["nodes"][1]["children"] = {2};
+        f.json["nodes"].push_back({{"translation",{4,0,0}}});
+        const auto moreJoints = f.Accessor(std::array<std::uint8_t,12>{1,0,0,0,1,0,0,0,1,0,0,0}, "VEC4", 4, 5121);
+        const auto moreWeights = f.Accessor(std::array<float,12>{0.5,0,0,0,0.5,0,0,0,0.5,0,0,0}, "VEC4", 4);
+        prim["attributes"]["JOINTS_1"] = moreJoints;
+        prim["attributes"]["WEIGHTS_1"] = moreWeights;
+        prim["attributes"]["WEIGHTS_0"] = moreWeights;
+        REQUIRE(codextex::LoadModel(f.Write("two-influences.glb"), model, error));
+        CHECK(model.surfaces.front().mesh.Vertices()[0].position.x == Catch::Approx(9));
+    }
+}
+
+TEST_CASE("GLB COLOR_0 preserves texture editing and missing UV restrictions", "[glb]") {
+    Fixture f;
+    auto& attrs = f.json["meshes"][0]["primitives"][0]["attributes"];
+    attrs["COLOR_0"] = 2;
+    bool missing = false;
+    SECTION("valid UVs") {}
+    SECTION("missing UVs") { attrs.erase("TEXCOORD_0"); missing = true; }
+    codextex::ImportedModel model;
+    std::string error;
+    REQUIRE(codextex::LoadModel(f.Write("colors.glb"), model, error));
+    CHECK(model.surfaces.front().mesh.Vertices().front().color == std::array<std::uint8_t, 4>{0,0,255,255});
+    if (missing) CHECK(model.surfaces[0].editError.find("UV") != std::string::npos);
+    else CHECK(model.surfaces[0].editError.empty());
 }
 
 TEST_CASE("GLB reads sparse attributes with an interleaved base stride", "[glb]") {

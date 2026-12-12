@@ -40,6 +40,7 @@ TEST_CASE("Recent imported materials restore embedded images without a PNG path"
     written.recentObjPath = LR"(D:\素材\character.glb)";
     written.recentSurfaceIndex = 2;
     written.recentSurfaceName = "옷 / Clothing";
+    written.recentGroup = {"옷 / Clothing", "Body"};
     std::string error;
     REQUIRE(codextex::HasRecentPrimaryAssetPair(written));
     REQUIRE(codextex::SaveCodexRequestSettings(path, written, error));
@@ -51,6 +52,7 @@ TEST_CASE("Recent imported materials restore embedded images without a PNG path"
     CHECK(restored.recentTexturePath.empty());
     CHECK(restored.recentSurfaceIndex == 2);
     CHECK(restored.recentSurfaceName == written.recentSurfaceName);
+    CHECK(restored.recentGroup == written.recentGroup);
     CHECK(codextex::HasRecentPrimaryAssetPair(restored));
     written.recentTexturePath = LR"(D:\素材\edited.png)";
     REQUIRE(codextex::SaveCodexRequestSettings(path, written, error));

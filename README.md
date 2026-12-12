@@ -1,8 +1,8 @@
 # CodexTex
 
 CodexTex is a Windows-native texture projection tool for OBJ, FBX, and GLB
-models. OBJ uses a separately loaded PNG; FBX and GLB import static material
-surfaces and their Base Color images. Choose one material to edit, capture the
+models. OBJ uses a separately loaded PNG. FBX and GLB import the default pose
+and Base Color images. Choose a material or a matching group, capture the
 current 3D view, obtain an edited projection image from Codex ImageGen (or a
 local PNG), mask the desired region, and bake into the working texture.
 
@@ -46,9 +46,10 @@ if it is not already present.
 ## Workflow
 
 1. Open a model. For OBJ, load its PNG independently. For FBX or GLB, choose the
-   Base Color material to edit when the model has several surfaces. A single
-   editable surface opens directly. Use `Choose Base Color PNG` to relink a
-   missing authored image; UV and material restrictions still apply.
+   material to edit. The picker shows a Base Color preview, source, edit status,
+   and UV overlap warnings. A single editable surface opens directly. Use
+   `Choose Base Color PNG` to replace an image. The new alpha is checked along
+   with the original UV and material restrictions.
 2. Optionally add inference references: OBJ + PNG pairs or FBX/GLB models with
    their material images. They appear only as viewport/ImageGen context. Other
    materials in the editable model also remain visible as context, independently
@@ -67,20 +68,26 @@ if it is not already present.
 7. All projection tabs bake into the same live working texture and see changes
    made by other tabs. Undo/redo is shared. Repeat as needed, then save the PNG.
 
-`Editing material` changes the active material from the main viewport. Before
-replacing a dirty working texture through model, material, or image loading,
+Use `Change materials...` in the main viewport to switch the active surface.
+`Edit matching materials together` is an opt-in choice for editable surfaces
+with identical image dimensions, RGBA pixels, and material settings. It merges
+their triangles for selection and projection, checks for overlaps across the
+group, and saves one PNG. With the option off, separate images stay independent.
+Materials already bound to the same image always share the live texture.
+
+Before replacing a dirty working texture through model, material, or image loading,
 CodexTex offers the existing save/discard/cancel confirmation. A successful model
 or material change resets projection tabs, face selection, and hidden faces.
-Replacing the working texture also resets texture undo history; opening only an
-OBJ preserves the independently loaded texture and its history. Failed imports or GPU resource preparation preserve the
-current session. Materials sharing the same image also display its edited texels;
-they do not receive independent texture copies for painting.
+Replacing the working texture also resets texture undo history. Opening only an
+OBJ preserves the independently loaded texture and its history. Failed imports
+or GPU resource preparation preserve the current session.
 
 FBX/GLB parsing runs in the background. `Cancel import` discards the pending
 result; the application waits for the resource-limited import to finish cleanup
 before starting another import. Cancellation does not interrupt the parser
-immediately. A recent input records the model path, material index and name, and
-an optional external PNG path. Older OBJ/PNG recent-input settings remain valid.
+immediately. A recent input records the model path, material index and name,
+the names of grouped materials, and an optional PNG path. Older OBJ/PNG
+recent-input settings remain valid.
 If the recorded material has changed, the material picker opens again.
 
 Texture history retains at most eight snapshots across undo and redo, within a
@@ -139,6 +146,10 @@ Ctrl+O opens a model, Ctrl+T opens a PNG texture, Ctrl+S saves the working textu
 and Ctrl+Z/Y undo and redo texture changes. Shortcuts follow the menu's enabled
 state; opening primary assets is limited to the main viewport. Text fields keep
 their own Ctrl+Z/Y behavior, and holding a shortcut does not repeat the action.
+
+Use `View vertex colors` to inspect imported RGB attributes and
+`Highlight overlapping faces` to color affected triangles pink. Both overlays
+are limited to the main viewport. Captures and saved pixels stay unchanged.
 
 For overlapping or mirrored UV layouts, `Mirrored UV side` can exclude either
 side of the active mesh's X midpoint from projection preview and baking. For
@@ -205,9 +216,9 @@ and pull requests, with cached vcpkg binaries and archived test diagnostics.
 
 ## Model support and limits
 
-The FBX and GLB paths support static Base Color editing, not every feature in
-either format. One material's Base Color image is editable at a time; the other
-material surfaces and independent inference references provide visible context.
+FBX and GLB support static Base Color editing. Each editing session works on one
+image across one or more materials. Other surfaces and independent inference
+references provide visible context.
 References cannot be selected, hidden by face tools, projected into, baked, or
 saved by CodexTex. The application does not unwrap or repack UVs, edit geometry,
 manage PBR auxiliary maps, or write OBJ, MTL, FBX, GLB, or project files. OBJ keeps
@@ -217,13 +228,14 @@ its existing separate-PNG workflow and does not use MTL texture bindings.
 | --- | --- |
 | Geometry | FBX polygons and GLB triangles, strips, and fans become static triangles grouped by material. Node hierarchy, geometry transforms, nonuniform scales, and mirrored winding are applied; normals use the inverse transpose. Missing normals are generated. |
 | Coordinates | FBX and GLB use right-handed Y-up meters after import. OBJ remains unitless in its authored coordinates. Primary and reference models use the same format-specific conversion, with no automatic alignment or relative scale correction. |
-| Images | Native Base Color images can be embedded or external PNG/JPEG. External references resolve relative to the model. A missing or undecodable authored image displays white and requires a replacement PNG before editing. An untextured material starts with a white working image. |
+| Images | Native Base Color images can be embedded or external PNG/JPEG. Embedded images take priority. For external images, CodexTex tries a same-name image beside the model, then the authored relative path, then an FBX absolute path. GLB resource URIs remain local and relative. A missing or undecodable authored image displays white and requires a replacement PNG before editing. An untextured material starts with a white working image. |
 | UVs | The Base Color binding selects its UV set. Texture transforms are applied consistently to display and bake. OBJ/FBX bottom-left UVs are converted once; GLB top-left UVs are preserved. UVs are never automatically repaired or packed. |
 | Materials | Base Color factors, supported wrap modes, alpha cutouts, and sidedness are kept separate from image pixels. GLB `MASK` and its cutoff are used by color, depth, face-ID, capture, and bake paths. FBX binary image alpha is treated as a cutout; fractional alpha is translucent. |
-| Editing restrictions | Translucent/`BLEND` surfaces, missing UVs, UVs outside a single 0..1 atlas, vertex colors, and zero Base Color RGB factors are display-only. FBX layered/procedural Base Color and separate opacity textures also require conversion before editing. These limitations are shown rather than silently baked incorrectly. |
-| Deformation | Skins, morph targets, and FBX geometry caches are rejected with an export-static-mesh message. Transform animation is not played; authored static transforms are imported with a warning. |
+| Transparency | GLB `BLEND` with fully opaque image and factor is editable. Translucent context is sorted back to front by surface center and contributes color without writing depth or face IDs. Intersecting translucent surfaces can have approximate ordering. |
+| Editing restrictions | Missing UVs, UVs outside one 0..1 atlas, translucent materials, and zero RGB factors are display-only. FBX layered/procedural Base Color and separate opacity maps still require conversion. Vertex color attributes are optional previews. |
+| Deformation | FBX evaluates skins and blend shapes. GLB applies default node or mesh morph weights before joint skinning, including inverse binds and multiple weight sets. Both import a static pose without animation playback. FBX geometry caches require a static export. |
 | GLB extensions | Required extensions are accepted only for `KHR_texture_transform`, `KHR_mesh_quantization`, and `KHR_materials_unlit`. Unsupported required extensions report their names. Draco, meshopt compression, and GPU instancing require export without those features. |
-| Saving | Saving writes the current texture as PNG. An external PNG can be saved back to its path; an embedded image or JPEG needs a PNG destination. FBX/GLB files and their embedded images remain unchanged. |
+| Saving | Saving writes the current texture as PNG. A PNG within the model folder can be saved in place. Embedded images, JPEGs, external paths outside the folder and groups prompt for a destination on the first save. FBX/GLB files and their embedded images remain unchanged. |
 
 Imports allow at most 2,000,000 triangles after expanding instances, a 512 MiB
 model file, and bounded external resources/parser allocations. GLB buffer data

@@ -299,20 +299,61 @@ TEST_CASE("FBX embedded images load without an external image file") {
     CHECK(model.surfaces[0].textureKey == model.surfaces[1].textureKey);
 }
 
-TEST_CASE("FBX failure and unsupported deformation preserve the previous model") {
+TEST_CASE("FBX corruption preserves the previous model") {
     const auto valid = WriteFbx("rollback-valid.fbx", FbxFixture());
     const auto corrupt = WriteFbx("rollback-invalid.fbx", "This is not an FBX file");
-    const auto deformed = WriteFbx("rollback-morph.fbx", FbxFixture(false, false, false, false, true));
     codextex::ImportedModel model;
     std::string error;
     REQUIRE(codextex::LoadFbxModel(valid, model, error));
-    for (const auto& path : {corrupt, deformed}) {
-        CHECK_FALSE(codextex::LoadFbxModel(path, model, error));
-        CHECK_FALSE(error.empty());
-        CHECK(model.sourcePath == valid);
-        REQUIRE(model.surfaces.size() == 2);
-        CHECK(model.surfaces[0].mesh.TriangleCount() == 1);
+    CHECK_FALSE(codextex::LoadFbxModel(corrupt, model, error));
+    CHECK_FALSE(error.empty());
+    CHECK(model.sourcePath == valid);
+    REQUIRE(model.surfaces.size() == 2);
+    CHECK(model.surfaces[0].mesh.TriangleCount() == 1);
+}
+
+TEST_CASE("FBX evaluates the default blend shape before applying node transforms") {
+    auto fixture = FbxFixture(false, false, false, false, true);
+    fixture.insert(fixture.find("}\nConnections:"), R"FBX(
+    Deformer: 501, "SubDeformer::Lift", "BlendShapeChannel" {
+        Version: 100
+        DeformPercent: 50
+        FullWeights: *1 { a: 100 }
     }
+    Geometry: 502, "Geometry::Lift", "Shape" {
+        Indexes: *1 { a: 0 }
+        Vertices: *3 { a: 0,0,100 }
+    }
+)FBX");
+    fixture.insert(fixture.rfind('}'), "    C: \"OO\", 501, 500\n    C: \"OO\", 502, 501\n");
+    codextex::ImportedModel model;
+    std::string error;
+    REQUIRE(codextex::LoadModel(WriteFbx("morph.fbx", fixture), model, error));
+    REQUIRE(model.surfaces.size() == 2);
+    CHECK(model.surfaces[0].mesh.Vertices()[0].position.z == Catch::Approx(3.5));
+    CHECK(model.surfaces[0].mesh.Vertices()[1].position.z == Catch::Approx(3));
+    CHECK(model.surfaces[0].editError.empty());
+}
+
+TEST_CASE("FBX prefers the image next to the model over the author's existing path") {
+    ComScope com;
+    auto fixture = FbxFixture(false, false, false, true);
+    const auto directory = WriteFbx("portable.fbx", "").parent_path();
+    const auto local = directory / "portable.png";
+    const auto authored = directory / "author" / "portable.png";
+    std::filesystem::create_directories(authored.parent_path());
+    std::string error;
+    codextex::TextureImage image;
+    image.Assign(1, 1, std::array<std::uint8_t, 4>{1,2,3,255});
+    REQUIRE(image.SavePng(authored, error));
+    image.Pixels()[0] = 170;
+    REQUIRE(image.SavePng(local, error));
+    while (fixture.find("texture.png") != std::string::npos)
+        fixture.replace(fixture.find("texture.png"), 11, authored.generic_string());
+    codextex::ImportedModel model;
+    REQUIRE(codextex::LoadModel(WriteFbx("portable.fbx", fixture), model, error));
+    CHECK(model.surfaces.front().baseColor.Pixels() == image.Pixels());
+    CHECK(model.surfaces.front().externalTexturePath == local);
 }
 
 TEST_CASE("FBX missing Base Color is tracked independently from UV editing restrictions") {
@@ -335,7 +376,7 @@ TEST_CASE("FBX missing Base Color is tracked independently from UV editing restr
     CHECK_FALSE(model.warnings.empty());
 }
 
-TEST_CASE("FBX vertex color surfaces explicitly restrict texture-only editing") {
+TEST_CASE("FBX vertex colors do not prevent Base Color editing") {
     auto fixture = FbxFixture();
     const auto layer = fixture.find("        Layer: 0 {");
     REQUIRE(layer != std::string::npos);
@@ -355,6 +396,6 @@ TEST_CASE("FBX vertex color surfaces explicitly restrict texture-only editing") 
     std::string error;
     INFO(error);
     REQUIRE(codextex::LoadFbxModel(path, model, error));
-    CHECK(model.surfaces[0].editError.find("vertex colors") != std::string::npos);
-    CHECK_FALSE(model.warnings.empty());
+    CHECK(model.surfaces[0].editError.empty());
+    CHECK(model.surfaces[0].mesh.Vertices()[0].color == std::array<std::uint8_t, 4>{255,0,0,255});
 }

@@ -29,6 +29,7 @@ struct CodexRequestSettings {
     // their embedded/default image when recentTexturePath is empty.
     std::int64_t recentSurfaceIndex{-1};
     std::string recentSurfaceName;
+    std::vector<std::string> recentGroup;
     std::vector<ImageGenPromptHistoryEntry> imageGenPromptHistory;
     // Zero means no successful ImageGen duration has been observed yet.
     std::int64_t lastImageGenDurationSeconds{};

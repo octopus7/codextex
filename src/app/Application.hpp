@@ -55,8 +55,10 @@ private:
                           bool recent = false);
     void PollModelImport();
     void DrawModelImport();
+    void SelectImportMaterial(const ImportedModel& model, std::size_t index);
+    void DrawMaterialPicker(ImportedModel& model);
     bool ActivateModelSurface(std::size_t index, ImportedModel* replacement = nullptr,
-                              const std::filesystem::path& overrideTexture = {});
+                              const std::filesystem::path& overrideTexture = {}, bool combine = false);
     void ResetMeshSelection();
     bool OpenTexture();
     bool OpenRecentPrimaryAssets();
@@ -134,12 +136,22 @@ private:
     std::optional<ImportedModel> importedModel_;
     std::size_t selectedModelSurface_{};
     std::size_t pendingModelSurface_{};
+    std::vector<std::size_t> editingGroup_;
+    std::vector<std::size_t> matchingMaterials_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> materialPreview_;
+    bool combineMaterials_{};
+    bool refreshPreview_{};
+    bool showVertexColors_{};
+    bool showUvOverlaps_{};
+    bool confirmTexturePath_{};
+    std::string materialMessage_;
     bool importingReference_{};
     bool importingRecent_{};
     bool discardImport_{};
     bool openImportPopup_{};
     std::int64_t pendingRecentSurfaceIndex_{-1};
     std::string pendingRecentSurfaceName_;
+    std::vector<std::string> pendingRecentGroup_;
     std::filesystem::path pendingOverrideTexture_;
 
     ProjectionWorkspaces projectionTabs_;
@@ -195,7 +207,7 @@ private:
     std::uint64_t nextProjectionId_{1};
     std::uint64_t textureRevision_{};
     bool tempFilesDirty_{true};
-    std::string status_ = "Open an OBJ and a PNG texture.";
+    std::string status_ = "Open an FBX, GLB or OBJ model.";
     bool statusIsError_{};
 };
 

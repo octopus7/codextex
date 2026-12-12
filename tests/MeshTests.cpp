@@ -139,4 +139,69 @@ f 4/1 5/2 6/3
     std::string error;
     REQUIRE(mesh.LoadObj(path, error));
     CHECK(mesh.UvOverlapCount() == 1);
+    CHECK(mesh.OverlappingFaces() == std::vector<std::uint8_t>{1,1});
+}
+
+TEST_CASE("Imported same-pixel materials form one optional editable mesh with unique IDs") {
+    using namespace codextex;
+    ImportedModel model;
+    model.sourcePath = "test.glb";
+    std::string error;
+    for (int i = 0; i < 5; ++i) {
+        ModelSurface s;
+        s.textureKey = std::to_string(i);
+        s.hasBaseColorImage = true;
+        s.baseColor.Assign(1, 1, std::array<std::uint8_t,4>{4,5,6,255});
+        const auto z = static_cast<float>(i);
+        REQUIRE(s.mesh.AssignTriangles(model.sourcePath,
+            {{{0,0,z},{},{0,0}},{{1,0,z},{},{1,0}},{{0,1,z},{},{0,1}}},error));
+        model.surfaces.push_back(std::move(s));
+    }
+    model.surfaces[2].appearance.baseColorFactor[1] = 0.5f;
+    model.surfaces[3].baseColor.Pixels()[2] = 7;
+    model.surfaces[4].hasBaseColorImage = false;
+    const auto matches = MatchingMaterials(model, 1);
+    REQUIRE(matches == std::vector<std::size_t>{1,0});
+    Mesh merged;
+    REQUIRE(BuildEditingMesh(model, matches, merged, error));
+    CHECK(merged.TriangleCount() == 2);
+    CHECK(merged.Vertices()[3].triangleId == 1);
+    CHECK(merged.UvOverlapCount() == 1);
+    CHECK(model.surfaces[1].mesh.TriangleCount() == 1);
+    CHECK(model.surfaces[0].textureKey != model.surfaces[1].textureKey);
+    TextureImage replacement;
+    replacement.Assign(1, 1, std::array<std::uint8_t,4>{33,44,55,255});
+    REQUIRE(UpdateGroupImage(model, matches, replacement, "shared.png"));
+    CHECK(model.surfaces[0].textureKey == model.surfaces[1].textureKey);
+    CHECK(model.surfaces[0].baseColor.Pixels()[0] == 33);
+    CHECK(model.surfaces[1].externalTexturePath == "shared.png");
+    CHECK(model.surfaces[2].baseColor.Pixels()[0] == 4);
+    model.surfaces[0].editError = "no UV";
+    CHECK(MatchingMaterials(model, 1) == std::vector<std::size_t>{1});
+}
+
+TEST_CASE("Imported outside images require an explicit PNG destination") {
+    const auto root = std::filesystem::temp_directory_path() / "codextex-import-save";
+    const auto model = root / "pack" / "m.fbx";
+    CHECK_FALSE(codextex::NeedsSaveAs(model, root / "pack" / "img.png"));
+    CHECK_FALSE(codextex::NeedsSaveAs(model, root / "pack" / "tex" / "img.png"));
+    CHECK(codextex::NeedsSaveAs(model, root / "pack" / ".." / "other" / "img.png"));
+    CHECK(codextex::NeedsSaveAs(model, root / "pack-other" / "img.png"));
+    CHECK(codextex::NeedsSaveAs(model, {}));
+}
+
+TEST_CASE("Imported replacements reclassify alpha without losing permanent restrictions") {
+    using namespace codextex;
+    ModelSurface s;
+    s.inferAlpha = true;
+    s.baseColor.Assign(1, 1, std::array<std::uint8_t,4>{4,5,6,0});
+    RefreshSurfaceAlpha(s);
+    CHECK(s.appearance.alphaMode == MaterialAlphaMode::Mask);
+    s.baseColor.Pixels()[3] = 128;
+    RefreshSurfaceAlpha(s);
+    CHECK_FALSE(s.editError.empty());
+    s.fixedRestriction = "No UV";
+    s.baseColor.Pixels()[3] = 255;
+    RefreshSurfaceAlpha(s);
+    CHECK(s.editError == "No UV");
 }
